@@ -1,0 +1,594 @@
+/**
+ * QR ATTENDANCE (IN / OUT + GPS flag) - Dept. of E&C, Govt. Polytechnic, Holenarasipura
+ * --------------------------------------------------------------------------------------
+ * Paste this file as "Code.gs" and the file "Scanner.html" in
+ * Extensions > Apps Script of the QR attendance spreadsheet, then
+ * Deploy > New deployment > Web app (Execute as: Me, Who has access: Anyone).
+ * A secret key (made automatically, see the "Phone Setup" tab) stops anyone
+ * else from recording attendance.
+ *
+ * Scanning on Android: the GitHub Pages scanner app (live camera, GPS, colour screen,
+ * photo after check-out) calls this web app with ?api=scan. The free "Binary Eye" app
+ * (text replies only) also still works.
+ *
+ * GPS flag (same rule as the existing check-in app): a scan is "Present" when the
+ * scanning phone is within RADIUS_M of the campus point, otherwise "Flagged (out of range)".
+ * Binary Eye cannot send the phone's location, so open the "Location page" link in
+ * Chrome at the start of each session: it saves the phone's GPS position, and scans
+ * for the next LOCATION_VALID_MINUTES use that position.
+ * Scans made on the Location page itself send the live GPS position with every scan.
+ *
+ * Photos: after a successful OUT, the student's small admission photo shows on the
+ * Location / scanner page and on the Live screen (Binary Eye can only show text).
+ * Photos come from the private Drive file PHOTO_FILE_ID and are sent only to pages
+ * opened with the secret key.
+ *
+ * Absent report: menu QR Attendance > Turn on daily absent report makes the
+ * "Absent Report" tab fill itself every day at ABSENT_REPORT_HOUR (days with no scans are skipped).
+ *
+ * How a scan is treated (one row per student per day in the QR_Log tab):
+ *   1st scan of the day  -> IN time recorded
+ *   2nd scan             -> OUT time + duration recorded
+ *   2nd scan too soon    -> WARNING, nothing changed
+ *   3rd and later scans  -> WARNING "already IN and OUT"
+ *   code not in Roster   -> WARNING "not in roster"
+ */
+
+var CFG = {
+  // The QR attendance spreadsheet. Used when this script is a separate project
+  // (made at script.google.com) instead of Extensions > Apps Script inside the sheet.
+  SPREADSHEET_ID: '1VKckLi0QuLXp082hpqTcNLLaJnm6S9TaFO4u9wZhllU',
+  ROSTER_SHEET: 'Roster',            // tab with the student list (columns: Name, Student ID)
+  LOG_SHEET: 'QR_Log',               // tab where every day's IN / OUT is written
+  REGISTER_SHEET: 'Day-wise Register',
+  SETUP_SHEET: 'Phone Setup',
+  TZ: 'Asia/Kolkata',
+  MIN_GAP_MINUTES: 2,                // a 2nd scan sooner than this is taken as an accidental repeat
+
+  // GPS check. Point and limit worked out from the existing Attendance tab
+  // (its Distance(m) column fits this point within 0.3 m; Present up to 20 m, Flagged from 21 m).
+  CAMPUS_LAT: 12.796284,
+  CAMPUS_LNG: 76.267426,
+  RADIUS_M: 20,
+  LOCATION_VALID_MINUTES: 240,       // how long a saved phone position is used for Binary Eye scans
+
+  // Student photos (small copies of the named 2025-26 admission photos, matched to the Roster by name)
+  PHOTO_FILE_ID: '1IesXY1x18iSQMMatyRTWaUasDSqY-2yZ',
+  PHOTO_AFTER: 'OUT',                // 'OUT' = photo after check-out only, 'BOTH' = after IN and OUT
+
+  // Absent report
+  ABSENT_SHEET: 'Absent Report',
+  ABSENT_REPORT_HOUR: 18             // 18 = 6 PM India time
+};
+
+var LOG_HEADERS = ['Date', 'Register No', 'Name', 'IN Time', 'OUT Time', 'Duration', 'Status', 'Scans',
+                   'IN Distance(m)', 'IN Accuracy(m)', 'OUT Distance(m)', 'OUT Accuracy(m)'];
+
+/* The spreadsheet this script works on */
+function ss_() {
+  var a = SpreadsheetApp.getActive();
+  if (a) return a;
+  if (CFG.SPREADSHEET_ID) return SpreadsheetApp.openById(CFG.SPREADSHEET_ID);
+  throw new Error('Set CFG.SPREADSHEET_ID to the QR attendance sheet ID.');
+}
+
+function alert_(msg) {
+  try { SpreadsheetApp.getUi().alert(msg); } catch (e) { Logger.log(msg); }
+}
+
+/* ---------- Menu in the spreadsheet ---------- */
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('QR Attendance')
+    .addItem('Update day-wise register', 'buildDayWiseRegister')
+    .addItem('Make today\'s absent report now', 'makeAbsentReport')
+    .addItem('Turn on daily absent report (6 PM)', 'turnOnDailyAbsentReport')
+    .addItem('Show phone setup links', 'showPhoneSetup')
+    .addItem('Create / check tabs', 'setupSheets')
+    .addToUi();
+}
+
+/* ---------- Web app ---------- */
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  var keyOk = String(p.key || '') === getKey_();
+
+  // 0) GitHub Pages scanner app sends ...?api=scan&key=KEY&id=...&lat=..&lng=..&acc=..  -> JSON reply
+  if (p.api) {
+    var out;
+    if (!keyOk) {
+      out = { ok: false, type: 'error', title: 'WRONG KEY', message: 'Not recorded. Paste the Location page link again in Settings.' };
+    } else if (p.api === 'ping') {
+      out = { ok: true, summary: getTodaySummary() };
+    } else if (p.api === 'scan') {
+      var loc = null;
+      if (p.lat !== undefined && p.lng !== undefined && p.lat !== '') {
+        loc = checkLocation_({ lat: p.lat, lng: p.lng, acc: p.acc });
+        if (loc) saveLocation({ lat: p.lat, lng: p.lng, acc: p.acc }, p.key);   // Binary Eye can use it too
+      }
+      var r = processScan_(p.id, loc);
+      out = { ok: true, type: r.type, title: r.title, name: r.name, id: r.id, message: r.message,
+              time: r.time, summary: r.summary };
+      if (wantPhoto_(r.recorded)) out.photo = getPhoto_(r.id);
+    } else {
+      out = { ok: false, type: 'error', title: 'UNKNOWN REQUEST', message: 'Update the scanner app.' };
+    }
+    return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 1) Scanner app (Binary Eye) sends ...?key=KEY&id=<scanned text>  -> short text reply
+  if (p.id !== undefined) {
+    var text = keyOk ? processScan_(p.id, null).text
+                     : 'X WRONG KEY - NOT RECORDED. Copy the scanner link again from the Phone Setup tab.';
+    return ContentService.createTextOutput(text).setMimeType(ContentService.MimeType.TEXT);
+  }
+
+  // 2) Location page / backup scanner page in Chrome: ...?key=KEY
+  if (!keyOk) {
+    return HtmlService.createHtmlOutput('<h2 style="font-family:Arial">Access denied</h2>' +
+      '<p style="font-family:Arial">Open the link from the Phone Setup tab of the attendance sheet.</p>');
+  }
+  var t = HtmlService.createTemplateFromFile('Scanner');
+  t.pageKey = getKey_();
+  t.view = p.view === 'live' ? 'live' : 'scan';
+  return t.evaluate()
+    .setTitle('E&C QR Attendance')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1');
+}
+
+/* ---------- Called by the Location / scanner page ---------- */
+function recordScan(raw, key, loc) {
+  if (String(key || '') !== getKey_()) return result_('error', 'WRONG KEY', '', '', 'Not recorded.');
+  if (loc) saveLocation(loc, key);
+  var res = processScan_(raw, checkLocation_(loc));
+  if (wantPhoto_(res.recorded)) res.photo = getPhoto_(res.id);
+  return res;
+}
+
+/* Live screen: newest scan (with photo after OUT), only with the secret key */
+function getLastScan(key) {
+  if (String(key || '') !== getKey_()) return null;
+  var s = PropertiesService.getScriptProperties().getProperty('LAST_SCAN');
+  if (!s) return { summary: getTodaySummary() };
+  var last = JSON.parse(s);
+  if (wantPhoto_(last.recorded)) last.photo = getPhoto_(last.id);
+  last.summary = getTodaySummary();
+  return last;
+}
+
+function wantPhoto_(recorded) {
+  return recorded === 'out' || (recorded === 'in' && CFG.PHOTO_AFTER === 'BOTH');
+}
+
+function getPhoto_(id) {
+  if (!CFG.PHOTO_FILE_ID || !id) return '';
+  var cache = CacheService.getScriptCache();
+  var pre = 'ph_' + CFG.PHOTO_FILE_ID.slice(-6) + '_';   // new photo file = fresh cache
+  var c = cache.get(pre + id);
+  if (c) return c === 'none' ? '' : c;
+  try {
+    var map = JSON.parse(DriveApp.getFileById(CFG.PHOTO_FILE_ID).getBlob().getDataAsString());
+    var put = {};
+    readRoster_().forEach(function (st) { put[pre + st.id] = map[st.id] || 'none'; });
+    cache.putAll(put, 21600);   // keep for 6 hours
+    return map[id] || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+/* Saves the phone's GPS position so Binary Eye scans can use it */
+function saveLocation(loc, key) {
+  if (String(key || '') !== getKey_()) return { ok: false, message: 'Wrong key' };
+  var chk = checkLocation_(loc);
+  if (!chk) return { ok: false, message: 'No GPS position received' };
+  chk.savedAt = new Date().getTime();
+  PropertiesService.getScriptProperties().setProperty('LAST_FIX', JSON.stringify(chk));
+  chk.validTill = Utilities.formatDate(new Date(chk.savedAt + CFG.LOCATION_VALID_MINUTES * 60000), CFG.TZ, 'HH:mm');
+  chk.ok = true;
+  return chk;
+}
+
+/* ---------- GPS helpers ---------- */
+function checkLocation_(loc) {
+  if (!loc || loc.lat === undefined || loc.lng === undefined || loc.lat === null) return null;
+  var lat = Number(loc.lat), lng = Number(loc.lng);
+  if (isNaN(lat) || isNaN(lng)) return null;
+  var dist = Math.round(distanceM_(lat, lng, CFG.CAMPUS_LAT, CFG.CAMPUS_LNG));
+  return { lat: lat, lng: lng, acc: Math.round(Number(loc.acc) || 0), dist: dist, inRange: dist <= CFG.RADIUS_M };
+}
+
+function savedLocation_() {
+  var s = PropertiesService.getScriptProperties().getProperty('LAST_FIX');
+  if (!s) return null;
+  var f = JSON.parse(s);
+  if (new Date().getTime() - f.savedAt > CFG.LOCATION_VALID_MINUTES * 60000) return null; // too old
+  return f;
+}
+
+function distanceM_(lat1, lng1, lat2, lng2) {
+  var R = 6371000, toR = Math.PI / 180;
+  var dLat = (lat2 - lat1) * toR, dLng = (lng2 - lng1) * toR;
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(lat1 * toR) * Math.cos(lat2 * toR) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function locFlag_(distText) {           // '' = not checked, otherwise number as text
+  if (distText === '' || distText === undefined) return 'nc';
+  return Number(distText) <= CFG.RADIUS_M ? 'ok' : 'out';
+}
+
+function statusFor_(inDist, outDist, hasOut) {
+  var a = locFlag_(inDist), b = hasOut ? locFlag_(outDist) : 'ok';
+  if (!hasOut) {
+    return a === 'ok' ? 'IN' : a === 'out' ? 'IN - Flagged (out of range)' : 'IN (location not checked)';
+  }
+  if (a === 'out' && b === 'out') return 'Flagged (check-in & check-out out of range)';
+  if (a === 'out') return 'Flagged (out of range)';
+  if (b === 'out') return 'Flagged (check-out out of range)';
+  if (a === 'nc' || b === 'nc') return 'Present (location not checked)';
+  return 'Present';
+}
+
+/* ---------- One scan: IN, OUT or warning ---------- */
+function processScan_(raw, liveLoc) {
+  var id = normaliseId_(raw);
+  if (!id) return withText_(result_('error', 'No code read', '', '', 'The scan was empty. Please scan again.'));
+
+  var student = findStudent_(id);
+  if (!student) {
+    return withText_(result_('error', 'NOT IN ROSTER', '', id,
+      'This code (' + id + ') is not in the ' + CFG.ROSTER_SHEET + ' tab. Attendance NOT recorded.'));
+  }
+
+  var loc = liveLoc || savedLocation_();          // live GPS from the page, or the saved position
+  var distTxt = loc ? String(loc.dist) : '';
+  var accTxt = loc ? String(loc.acc) : '';
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = getLogSheet_();
+    var now = new Date();
+    var date = Utilities.formatDate(now, CFG.TZ, 'yyyy-MM-dd');
+    var time = Utilities.formatDate(now, CFG.TZ, 'HH:mm:ss');
+    var data = sh.getDataRange().getDisplayValues();
+
+    var rowNo = -1;
+    for (var r = data.length - 1; r >= 1; r--) {
+      if (data[r][0] === date && String(data[r][1]).toUpperCase() === student.id) { rowNo = r + 1; break; }
+    }
+
+    var res, status;
+    if (rowNo === -1) {
+      // First scan today -> IN
+      status = statusFor_(distTxt, '', false);
+      writeRow_(sh, sh.getLastRow() + 1,
+        [date, student.id, student.name, time, '', '', status, '1', distTxt, accTxt, '', ''],
+        colourFor_(status, false));
+      res = result_('in', 'IN MARKED', student.name, student.id, 'IN time ' + time + ' recorded for ' + date + '.');
+      res.short = 'IN at ' + time;
+      res.recorded = 'in';
+    } else {
+      var row = data[rowNo - 1];
+      var inTime = row[3], outTime = row[4];
+      var scans = (parseInt(row[7], 10) || 1) + 1;
+      if (!outTime) {
+        var gapMin = (toSeconds_(time) - toSeconds_(inTime)) / 60;
+        if (gapMin < CFG.MIN_GAP_MINUTES) {
+          sh.getRange(rowNo, 8).setNumberFormat('@').setValue(String(scans));
+          res = result_('warn', 'ALREADY IN', student.name, student.id,
+            'IN was marked at ' + inTime + '. Scanned again too soon, so OUT is NOT recorded. ' +
+            'Scan after ' + CFG.MIN_GAP_MINUTES + ' minutes to mark OUT.');
+          res.short = 'IN was ' + inTime + '. OUT NOT marked (scan after ' + CFG.MIN_GAP_MINUTES + ' min)';
+        } else {
+          var dur = formatDuration_(toSeconds_(time) - toSeconds_(inTime));
+          status = statusFor_(row[8], distTxt, true);
+          writeRow_(sh, rowNo,
+            [date, student.id, student.name, inTime, time, dur, status, String(scans), row[8] || '', row[9] || '', distTxt, accTxt],
+            colourFor_(status, true));
+          res = result_('out', 'OUT MARKED', student.name, student.id,
+            'OUT time ' + time + ' recorded. IN was ' + inTime + ', duration ' + dur + '.');
+          res.short = 'OUT at ' + time + ' (IN ' + inTime.slice(0, 5) + ', ' + dur + ')';
+          res.recorded = 'out';
+        }
+      } else {
+        sh.getRange(rowNo, 8).setNumberFormat('@').setValue(String(scans));
+        res = result_('warn', 'ALREADY IN & OUT', student.name, student.id,
+          'Today IN ' + inTime + ' and OUT ' + outTime + ' are already recorded. Nothing changed.');
+        res.short = 'IN ' + inTime.slice(0, 5) + ', OUT ' + outTime.slice(0, 5) + ' already. Nothing changed';
+      }
+    }
+
+    // Location line for IN / OUT scans
+    if (res.type === 'in' || res.type === 'out') {
+      if (!loc) {
+        res.locText = '!! LOCATION NOT CHECKED - open the Location page in Chrome';
+        res.locFlag = 'nc';
+      } else if (loc.inRange) {
+        res.locText = 'Location OK: ' + loc.dist + ' m from campus point';
+        res.locFlag = 'ok';
+      } else {
+        res.locText = '!! FLAGGED (out of range): ' + loc.dist + ' m from campus point';
+        res.locFlag = 'out';
+      }
+      if (res.locFlag !== 'ok') res.type = 'warn';
+      res.message += ' ' + res.locText + '.';
+    }
+
+    SpreadsheetApp.flush();
+    res.summary = todaySummary_(sh, date);
+    withText_(res);
+    PropertiesService.getScriptProperties().setProperty('LAST_SCAN', JSON.stringify({
+      at: new Date().getTime(), time: res.time, type: res.type, title: res.title, name: res.name, id: res.id,
+      short: res.short || '', locText: res.locText || '', message: res.message, recorded: res.recorded || ''
+    }));
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* Short reply shown by the scanner app (Binary Eye shows it as a message, max ~240 characters) */
+function withText_(res) {
+  var mark = { in: 'OK  ', out: 'OK  ', warn: '!! WARNING: ', error: 'X ' }[res.type] || '';
+  var lines = [mark + res.title];
+  if (res.name) lines.push(res.name + ' (' + res.id + ')');
+  lines.push(res.short || res.message);
+  if (res.locText) lines.push(res.locText);
+  if (res.summary) lines.push('Today: ' + res.summary.total + ' of ' + res.summary.roster + ' scanned');
+  res.text = lines.join('\n');
+  return res;
+}
+
+function colourFor_(status, hasOut) {
+  if (status.indexOf('Flagged') > -1) return '#f4cccc';
+  if (status.indexOf('not checked') > -1) return '#fff2cc';
+  return hasOut ? '#cfe2f3' : '#d9ead3';
+}
+
+/* Counts for the top of the scanner page */
+function getTodaySummary() {
+  var sh = getLogSheet_();
+  return todaySummary_(sh, Utilities.formatDate(new Date(), CFG.TZ, 'yyyy-MM-dd'));
+}
+
+/* ---------- Day-wise register (menu item) ---------- */
+function buildDayWiseRegister() {
+  var ss = ss_();
+  var roster = readRoster_();
+  var log = getLogSheet_().getDataRange().getDisplayValues().slice(1);
+
+  var dates = {};
+  var map = {};
+  log.forEach(function (r) {
+    if (!r[0] || !r[1]) return;
+    dates[r[0]] = true;
+    map[r[0] + '|' + String(r[1]).toUpperCase()] = r;
+  });
+  var dateList = Object.keys(dates).sort();
+
+  var header = ['Register No', 'Name'].concat(dateList.map(function (d) {
+    var p = d.split('-'); return p[2] + '-' + p[1] + '-' + p[0];
+  })).concat(['Days present', 'Working days', '%', 'Days flagged']);
+
+  var out = [header], bg = [header.map(function () { return '#d9d9d9'; })];
+  roster.forEach(function (s) {
+    var line = [s.id, s.name], colours = ['#ffffff', '#ffffff'], present = 0, flagged = 0;
+    dateList.forEach(function (d) {
+      var r = map[d + '|' + s.id];
+      if (!r) { line.push('A'); colours.push('#f4cccc'); return; }
+      present++;
+      var f = String(r[6]).indexOf('Flagged') > -1;
+      if (f) flagged++;
+      var cell = r[4] ? 'P ' + r[3].slice(0, 5) + '-' + r[4].slice(0, 5) : 'IN ' + r[3].slice(0, 5) + ' (no OUT)';
+      if (f) cell += ' F';
+      line.push(cell);
+      colours.push(f ? '#f9cb9c' : (r[4] ? '#d9ead3' : '#fff2cc'));
+    });
+    var pct = dateList.length ? Math.round(present * 1000 / dateList.length) / 10 : 0;
+    line.push(String(present), String(dateList.length), String(pct), String(flagged));
+    colours.push('#ffffff', '#ffffff', pct < 75 ? '#f4cccc' : '#ffffff', flagged ? '#f9cb9c' : '#ffffff');
+    out.push(line); bg.push(colours);
+  });
+
+  var sh = ss.getSheetByName(CFG.REGISTER_SHEET) || ss.insertSheet(CFG.REGISTER_SHEET);
+  sh.clear();
+  var rng = sh.getRange(1, 1, out.length, header.length);
+  rng.setNumberFormat('@').setValues(out).setBackgrounds(bg);
+  sh.getRange(1, 1, 1, header.length).setFontWeight('bold');
+  sh.setFrozenRows(1); sh.setFrozenColumns(2);
+  sh.autoResizeColumns(1, header.length);
+  ss.toast('Day-wise register updated for ' + dateList.length + ' day(s). P = IN and OUT, F = GPS flagged, A = absent.', 'QR Attendance', 6);
+}
+
+/* ---------- Absent report (end of the day) ---------- */
+function makeAbsentReport(dateText) {
+  var date = (typeof dateText === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateText))
+    ? dateText : Utilities.formatDate(new Date(), CFG.TZ, 'yyyy-MM-dd');
+  var ss = ss_();
+  var roster = readRoster_();
+  var log = getLogSheet_().getDataRange().getDisplayValues().slice(1).filter(function (r) { return r[0] === date; });
+  if (!log.length) {
+    if (!isTrigger_()) ss.toast('No scans on ' + date + ', so no absent report was made (holiday?).', 'QR Attendance', 6);
+    return;
+  }
+  var byId = {};
+  log.forEach(function (r) { byId[String(r[1]).toUpperCase()] = r; });
+
+  var absent = [], noOut = [], flagged = [];
+  roster.forEach(function (s) {
+    var r = byId[s.id];
+    if (!r) { absent.push([date, s.id, s.name, 'Absent', 'No scan today']); return; }
+    if (!r[4]) noOut.push([date, s.id, s.name, 'No check-out', 'IN ' + r[3] + ', no OUT scan']);
+    if (String(r[6]).indexOf('Flagged') > -1) flagged.push([date, s.id, s.name, 'GPS flagged', r[6]]);
+  });
+  var present = roster.length - absent.length;
+  var block = [[date, '', '', 'SUMMARY', 'Present ' + present + ' of ' + roster.length + ', Absent ' + absent.length +
+                ', No check-out ' + noOut.length + ', GPS flagged ' + flagged.length]]
+              .concat(absent, noOut, flagged);
+
+  var head = ['Date', 'Register No', 'Name', 'Report', 'Details'];
+  var sh = ss.getSheetByName(CFG.ABSENT_SHEET) || ss.insertSheet(CFG.ABSENT_SHEET);
+  var old = sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, 5).getDisplayValues() : [];
+  var keep = old.filter(function (r) { return r[0] !== date; });      // a re-run replaces that day's rows
+  var all = keep.concat(block);
+  sh.clear();
+  sh.getRange(1, 1, 1, 5).setValues([head]).setFontWeight('bold').setBackground('#d9d9d9');
+  sh.setFrozenRows(1);
+  var rg = sh.getRange(2, 1, all.length, 5);
+  rg.setNumberFormat('@').setValues(all);
+  var bg = all.map(function (r) {
+    var c = r[3] === 'SUMMARY' ? '#cfe2f3' : r[3] === 'Absent' ? '#f4cccc' : r[3] === 'No check-out' ? '#fff2cc' : '#f9cb9c';
+    return [c, c, c, c, c];
+  });
+  rg.setBackgrounds(bg);
+  sh.autoResizeColumns(1, 5);
+  if (!isTrigger_()) ss.toast('Absent report for ' + date + ': ' + absent.length + ' absent, ' + noOut.length + ' without check-out.', 'QR Attendance', 6);
+}
+
+/* Runs by itself every evening once turned on */
+function dailyAbsentReport() {
+  makeAbsentReport();
+}
+
+function turnOnDailyAbsentReport() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'dailyAbsentReport') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('dailyAbsentReport').timeBased().atHour(CFG.ABSENT_REPORT_HOUR).everyDays(1)
+    .inTimezone(CFG.TZ).create();
+  ss_().toast('The absent report will be made every day around ' + CFG.ABSENT_REPORT_HOUR + ':00.', 'QR Attendance', 6);
+}
+
+function isTrigger_() {
+  try { SpreadsheetApp.getUi(); return false; } catch (e) { return true; }
+}
+
+/* ---------- Tabs ---------- */
+function setupSheets() {
+  getLogSheet_();
+  readRoster_();
+  getKey_();
+  ss_().toast('Tabs are ready.', 'QR Attendance', 5);
+}
+
+function getLogSheet_() {
+  var ss = ss_();
+  var sh = ss.getSheetByName(CFG.LOG_SHEET) || ss.insertSheet(CFG.LOG_SHEET);
+  var first = sh.getLastRow() === 0 ? [] : sh.getRange(1, 1, 1, LOG_HEADERS.length).getDisplayValues()[0];
+  if (first.join('|') !== LOG_HEADERS.join('|')) {
+    sh.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]).setFontWeight('bold').setBackground('#d9d9d9');
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, sh.getMaxRows(), LOG_HEADERS.length).setNumberFormat('@');
+  }
+  return sh;
+}
+
+function writeRow_(sh, rowNo, values, colour) {
+  var rg = sh.getRange(rowNo, 1, 1, values.length).setNumberFormat('@').setValues([values]);
+  if (colour) rg.setBackground(colour);
+}
+
+/* ---------- Secret key and phone setup links ---------- */
+function getKey_() {
+  var props = PropertiesService.getScriptProperties();
+  var k = props.getProperty('SCAN_KEY');
+  if (!k) {
+    k = Utilities.getUuid().replace(/-/g, '').slice(0, 10).toUpperCase();
+    props.setProperty('SCAN_KEY', k);
+  }
+  return k;
+}
+
+function showPhoneSetup() {
+  var url = ScriptApp.getService().getUrl() || '';
+  url = url.replace(/\/dev$/, '/exec');
+  if (!url) {
+    alert_('Deploy the web app first (Deploy > New deployment > Web app), then run this again.');
+    return;
+  }
+  var key = getKey_();
+  var scanLink = url + '?key=' + key + '&id=';
+  var pageLink = url + '?key=' + key;
+  var liveLink = url + '?key=' + key + '&view=live';
+  var ss = ss_();
+  var sh = ss.getSheetByName(CFG.SETUP_SHEET) || ss.insertSheet(CFG.SETUP_SHEET);
+  sh.clear();
+  sh.getRange(1, 1, 8, 2).setValues([
+    ['Binary Eye "URL to forward to" (copy exactly, it ends with id=)', scanLink],
+    ['Binary Eye "Request type"', 'GET and simply add content'],
+    ['Location page (open in Chrome at the start of each session)', pageLink],
+    ['Live screen with photos (laptop or second phone, Chrome)', liveLink],
+    ['Campus point and limit', CFG.CAMPUS_LAT + ', ' + CFG.CAMPUS_LNG + '  |  ' + CFG.RADIUS_M + ' m'],
+    ['Saved location is used for', CFG.LOCATION_VALID_MINUTES + ' minutes'],
+    ['Secret key (keep private)', key],
+    ['Made on', Utilities.formatDate(new Date(), CFG.TZ, 'dd-MM-yyyy HH:mm')]
+  ]);
+  sh.getRange('A:A').setFontWeight('bold');
+  sh.setColumnWidth(1, 380); sh.setColumnWidth(2, 700);
+  ss.setActiveSheet(sh);
+  alert_('Phone setup links are in the "' + CFG.SETUP_SHEET + '" tab.\n\nScanner app link:\n' + scanLink);
+}
+
+/* ---------- Roster ---------- */
+function readRoster_() {
+  var sh = ss_().getSheetByName(CFG.ROSTER_SHEET);
+  if (!sh) throw new Error('Tab "' + CFG.ROSTER_SHEET + '" not found. Rename your student list tab or change CFG.ROSTER_SHEET.');
+  var v = sh.getDataRange().getDisplayValues();
+  var h = v[0].map(function (x) { return String(x).toUpperCase(); });
+  var idCol = -1, nameCol = -1;
+  h.forEach(function (x, i) {
+    if (idCol < 0 && (x.indexOf('ID') > -1 || x.indexOf('REG') > -1)) idCol = i;
+    if (nameCol < 0 && x.indexOf('NAME') > -1) nameCol = i;
+  });
+  if (idCol < 0 || nameCol < 0) throw new Error('Roster needs a "Name" column and a "Student ID" (or "Register No") column.');
+  var list = [];
+  for (var r = 1; r < v.length; r++) {
+    var id = String(v[r][idCol]).trim().toUpperCase().replace(/\s+/g, '');
+    if (id) list.push({ id: id, name: String(v[r][nameCol]).trim() });
+  }
+  return list;
+}
+
+function findStudent_(id) {
+  var list = readRoster_();
+  for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+  return null;
+}
+
+/* ---------- Helpers ---------- */
+function normaliseId_(raw) {
+  var s = String(raw || '').trim();
+  var m = s.match(/[?&]id=([^&#]+)/);       // also accepts a QR that holds a link ending ?id=...
+  if (m) s = decodeURIComponent(m[1]);
+  return s.toUpperCase().replace(/\s+/g, '');
+}
+
+function toSeconds_(t) {
+  var p = String(t).split(':');
+  return (+p[0] || 0) * 3600 + (+p[1] || 0) * 60 + (+p[2] || 0);
+}
+
+function formatDuration_(sec) {
+  if (sec < 0) sec = 0;
+  var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  return h + 'h ' + m + 'm';
+}
+
+function todaySummary_(sh, date) {
+  var v = sh.getDataRange().getDisplayValues(), inside = 0, done = 0, flagged = 0;
+  for (var r = 1; r < v.length; r++) {
+    if (v[r][0] !== date) continue;
+    if (v[r][4]) done++; else inside++;
+    if (String(v[r][6]).indexOf('Flagged') > -1) flagged++;
+  }
+  return { date: date, inNow: inside, inOut: done, total: inside + done, flagged: flagged, roster: readRoster_().length };
+}
+
+function result_(type, title, name, id, message) {
+  return {
+    type: type, title: title, name: name, id: id, message: message,
+    time: Utilities.formatDate(new Date(), CFG.TZ, 'dd-MM-yyyy HH:mm:ss')
+  };
+}

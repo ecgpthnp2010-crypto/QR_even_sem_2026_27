@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#1a3d7c">
+<title>E&amp;C QR Attendance</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<!--
+  E&C QR Attendance scanner (GitHub Pages).
+  This file holds NO secret key, NO student list and NO photos.
+  The web app link with its key is pasted once on the phone and stays only in that phone's browser storage.
+-->
+<style>
+  *{box-sizing:border-box}
+  body{font-family:Roboto,Arial,sans-serif;margin:0;background:#111;color:#fff}
+  header{background:#1a3d7c;padding:10px 14px;display:flex;align-items:center;justify-content:space-between}
+  header h1{font-size:17px;margin:0}
+  header button{background:transparent;border:1px solid #fff;color:#fff;border-radius:8px;padding:6px 10px;font-size:14px}
+  #sum{font-size:13px;padding:6px 14px;background:#0d2550}
+  #gps{font-size:13px;padding:6px 14px;background:#333}
+  #camWrap{position:relative;width:100%;max-width:640px;margin:0 auto}
+  video{width:100%;display:block;background:#000}
+  #frame{position:absolute;left:50%;top:50%;width:62vmin;height:62vmin;max-width:340px;max-height:340px;
+         transform:translate(-50%,-50%);border:4px solid rgba(255,255,255,.85);border-radius:16px}
+  #hint{text-align:center;padding:10px;font-size:16px}
+  #startBtn{display:none;margin:16px auto;font-size:20px;padding:16px 24px;border:0;border-radius:12px;background:#1a73e8;color:#fff}
+  #recent{max-width:640px;margin:0 auto;padding:0 10px 20px;font-size:14px}
+  #recent div{background:#222;border-radius:8px;padding:7px 10px;margin:4px 0;border-left:6px solid #999}
+  #overlay{position:fixed;inset:0;display:none;flex-direction:column;justify-content:center;align-items:center;
+           text-align:center;padding:24px;z-index:9}
+  #overlay h2{font-size:34px;margin:0 0 8px}
+  #overlay .nm{font-size:25px;font-weight:bold}
+  #overlay .id{font-size:19px;margin:4px 0 12px}
+  #overlay .msg{font-size:18px;line-height:1.4;max-width:520px}
+  #overlay .tap{font-size:14px;opacity:.8;margin-top:18px}
+  #oPhoto{width:84px;height:105px;object-fit:cover;border-radius:8px;border:3px solid #fff;display:none;margin:4px auto 10px}
+  .in{background:#188038}.out{background:#1967d2}.warn{background:#e37400}.error{background:#c5221f}
+  #setup{display:none;padding:18px;max-width:640px;margin:0 auto;font-size:16px;line-height:1.45}
+  #setup textarea{width:100%;height:110px;font-size:15px;border-radius:8px;padding:8px}
+  #setup button{font-size:18px;padding:12px 18px;border:0;border-radius:10px;background:#1a73e8;color:#fff;margin-top:10px}
+  #setupMsg{margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>E&amp;C QR Attendance</h1>
+  <button onclick="showSetup()">Settings</button>
+</header>
+<div id="sum">Not connected yet</div>
+<div id="gps">GPS: waiting...</div>
+
+<div id="setup">
+  <p><b>One-time setup on this phone</b></p>
+  <p>Open the <b>Phone Setup</b> tab of your QR attendance sheet, copy the
+     <b>Location page</b> link (it starts with https://script.google.com/ and ends with ?key=...), and paste it here.</p>
+  <textarea id="linkIn" placeholder="https://script.google.com/macros/s/.../exec?key=..."></textarea>
+  <button onclick="saveSetup()">Save and test</button>
+  <div id="setupMsg"></div>
+  <p style="font-size:13px;opacity:.8">The link is kept only in this phone's browser. It is never part of the app files.</p>
+</div>
+
+<div id="scanArea">
+  <div id="camWrap"><video id="video" playsinline muted></video><div id="frame"></div></div>
+  <div id="hint">Opening camera...</div>
+  <button id="startBtn" onclick="startCamera()">Start camera</button>
+  <div id="recent"></div>
+</div>
+
+<div id="overlay" onclick="closeOverlay()">
+  <h2 id="oTitle"></h2>
+  <img id="oPhoto" alt="">
+  <div class="nm" id="oName"></div>
+  <div class="id" id="oId"></div>
+  <div class="msg" id="oMsg"></div>
+  <div class="tap">Tap to scan the next card</div>
+</div>
+
+<canvas id="cv" style="display:none"></canvas>
+<script src="jsQR.js"></script>
+<script>
+var STORE = 'ecqr_link';
+var api = null;                 // { url, key } from the pasted link
+var lastLoc = null, busy = false, lastCode = '', lastAt = 0, overlayTimer = null, detector = null;
+var video = document.getElementById('video'), cv = document.getElementById('cv'), ctx = cv.getContext('2d', { willReadFrequently: true });
+
+/* ---------- Setup ---------- */
+function parseLink(text) {
+  var m = String(text || '').trim().match(/^(https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec)\?(?:.*&)?key=([A-Za-z0-9]+)/);
+  return m ? { url: m[1], key: m[2] } : null;
+}
+function showSetup() {
+  document.getElementById('setup').style.display = 'block';
+  document.getElementById('scanArea').style.display = 'none';
+  if (api) document.getElementById('linkIn').value = api.url + '?key=' + api.key;
+}
+function saveSetup() {
+  var p = parseLink(document.getElementById('linkIn').value);
+  var msg = document.getElementById('setupMsg');
+  if (!p) { msg.textContent = 'That does not look like the Location page link. Copy it again from the Phone Setup tab.'; return; }
+  msg.textContent = 'Testing...';
+  call(p, { api: 'ping' }).then(function (r) {
+    if (r && r.ok) {
+      localStorage.setItem(STORE, JSON.stringify(p)); api = p;
+      msg.textContent = 'Connected. ' + r.summary.roster + ' students in the roster.';
+      showSummary(r.summary);
+      setTimeout(function () {
+        document.getElementById('setup').style.display = 'none';
+        document.getElementById('scanArea').style.display = 'block';
+        startCamera();
+      }, 800);
+    } else {
+      msg.textContent = 'The sheet answered: ' + ((r && r.message) || 'wrong key') + '. Check the link.';
+    }
+  }).catch(function (e) { msg.textContent = 'Could not reach the web app: ' + e.message; });
+}
+
+/* ---------- Talking to the Apps Script web app ---------- */
+function call(p, params) {
+  params.key = p.key;
+  var qs = Object.keys(params).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
+  return fetch(p.url + '?' + qs, { method: 'GET', redirect: 'follow', cache: 'no-store' })
+    .then(function (res) { return res.text(); })
+    .then(function (t) { return JSON.parse(t); });
+}
+
+/* ---------- GPS (sent with every scan) ---------- */
+function startGps() {
+  var g = document.getElementById('gps');
+  if (!navigator.geolocation) { g.textContent = 'GPS: not available on this phone'; return; }
+  navigator.geolocation.watchPosition(function (p) {
+    lastLoc = { lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy), at: Date.now() };
+    g.textContent = 'GPS: on (accuracy ' + lastLoc.acc + ' m)';
+    g.style.background = lastLoc.acc <= 50 ? '#0b5d1e' : '#7a4a00';
+  }, function (err) {
+    g.textContent = 'GPS: blocked (' + err.message + '). Scans will be marked "location not checked".';
+    g.style.background = '#7a1410';
+  }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
+}
+
+/* ---------- Camera and QR reading ---------- */
+function startCamera() {
+  var hint = document.getElementById('hint');
+  if (!api) { showSetup(); return; }
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }).then(function (s) {
+    video.srcObject = s; video.play();
+    document.getElementById('startBtn').style.display = 'none';
+    hint.textContent = 'Hold a QR card inside the white square';
+    if ('BarcodeDetector' in window) {
+      try { detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { detector = null; }
+    }
+    requestAnimationFrame(tick);
+  }).catch(function (e) {
+    hint.textContent = 'Camera not allowed: ' + e.message + '. Allow the camera for this site, then tap Start camera.';
+    document.getElementById('startBtn').style.display = 'block';
+  });
+}
+
+function tick() {
+  if (video.readyState === video.HAVE_ENOUGH_DATA && !busy && !overlayOpen()) {
+    if (detector) {
+      detector.detect(video).then(function (codes) {
+        if (codes.length) gotCode(codes[0].rawValue);
+      }).catch(function () { detector = null; });
+    } else {
+      var w = video.videoWidth, h = video.videoHeight, sc = Math.min(1, 800 / Math.max(w, h));
+      cv.width = Math.round(w * sc); cv.height = Math.round(h * sc);
+      ctx.drawImage(video, 0, 0, cv.width, cv.height);
+      var img = ctx.getImageData(0, 0, cv.width, cv.height);
+      var c = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+      if (c && c.data) gotCode(c.data);
+    }
+  }
+  setTimeout(function () { requestAnimationFrame(tick); }, 120);
+}
+
+function gotCode(code) {
+  code = String(code || '').trim();
+  var now = Date.now();
+  if (!code || busy || (code === lastCode && now - lastAt < 5000)) return;
+  lastCode = code; lastAt = now;
+  busy = true;
+  if (navigator.vibrate) navigator.vibrate(60);
+  document.getElementById('hint').textContent = 'Recording ' + code + '...';
+  var params = { api: 'scan', id: code };
+  if (lastLoc && Date.now() - lastLoc.at < 120000) { params.lat = lastLoc.lat; params.lng = lastLoc.lng; params.acc = lastLoc.acc; }
+  call(api, params).then(function (r) {
+    busy = false; show(r); if (r.summary) showSummary(r.summary);
+  }).catch(function (e) {
+    busy = false;
+    show({ type: 'error', title: 'NOT SAVED', id: code, message: 'No answer from the sheet (' + e.message + '). Check the internet and scan again.' });
+  });
+}
+
+/* ---------- Result screen ---------- */
+function overlayOpen() { return document.getElementById('overlay').style.display === 'flex'; }
+function show(r) {
+  var o = document.getElementById('overlay');
+  o.className = r.type || 'error'; o.style.display = 'flex';
+  document.getElementById('oTitle').textContent = r.title || '';
+  document.getElementById('oName').textContent = r.name || '';
+  document.getElementById('oId').textContent = r.id || '';
+  document.getElementById('oMsg').textContent = (r.message || '') + (r.time ? '  (' + r.time + ')' : '');
+  var ph = document.getElementById('oPhoto');
+  if (r.photo && r.photo.indexOf('data:image/jpeg;base64,') === 0) { ph.src = r.photo; ph.style.display = 'block'; }
+  else { ph.removeAttribute('src'); ph.style.display = 'none'; }
+  sound(r.type);
+  var item = document.createElement('div');
+  item.style.borderLeftColor = { in: '#188038', out: '#1967d2', warn: '#e37400', error: '#c5221f' }[r.type] || '#999';
+  item.textContent = (r.time ? r.time.slice(11, 16) + '  ' : '') + (r.title || '') + '  ' + (r.name || r.id || '');
+  var list = document.getElementById('recent'); list.insertBefore(item, list.firstChild);
+  while (list.children.length > 15) list.removeChild(list.lastChild);
+  clearTimeout(overlayTimer);
+  overlayTimer = setTimeout(closeOverlay, (r.type === 'in' || r.type === 'out') ? 2500 : 4500);
+}
+function closeOverlay() {
+  clearTimeout(overlayTimer);
+  document.getElementById('overlay').style.display = 'none';
+  document.getElementById('hint').textContent = 'Hold a QR card inside the white square';
+}
+var ac = null;
+function sound(type) {
+  try {
+    var ok = (type === 'in' || type === 'out');
+    if (navigator.vibrate) navigator.vibrate(ok ? 200 : [400, 150, 400, 150, 400]);
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    var n = ok ? 1 : 3;
+    for (var i = 0; i < n; i++) {
+      var os = ac.createOscillator(), g = ac.createGain();
+      os.frequency.value = ok ? 1000 : 300; os.connect(g); g.connect(ac.destination); g.gain.value = 0.3;
+      os.start(ac.currentTime + i * 0.3); os.stop(ac.currentTime + i * 0.3 + 0.2);
+    }
+  } catch (e) {}
+}
+function showSummary(s) {
+  document.getElementById('sum').textContent = s.date.split('-').reverse().join('-') +
+    '  |  Scanned ' + s.total + ' of ' + s.roster + '  |  IN only ' + s.inNow + '  |  IN & OUT ' + s.inOut +
+    (s.flagged ? '  |  Flagged ' + s.flagged : '');
+}
+
+/* ---------- Start ---------- */
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+try { api = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { api = null; }
+startGps();
+if (!api) showSetup();
+else {
+  call(api, { api: 'ping' }).then(function (r) { if (r && r.summary) showSummary(r.summary); }).catch(function () {});
+  startCamera();
+}
+</script>
+</body>
+</html>
